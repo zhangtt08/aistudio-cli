@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="348" viewBox="0 0 1120 348" role="img" aria-labelledby="t d">
+<title id="t">Two references, one command</title>
+<desc id="d">A PowerShell video request for a folded paper boat at sunset. Illustrative example.</desc>
+<defs>
+<linearGradient id="sky" x2="0" y2="1"><stop stop-color="#5542a1"/><stop offset=".49" stop-color="#f57979"/><stop offset="1" stop-color="#ffcf81"/></linearGradient>
+<linearGradient id="sea" x2=".18" y2="1"><stop stop-color="#73529e"/><stop offset="1" stop-color="#102451"/></linearGradient>
+<clipPath id="frame"><rect width="480" height="270" rx="14"/></clipPath>
+</defs>
+<rect width="1120" height="348" rx="21" fill="#10172a"/>
+<g font-family="Consolas,monospace" fill="#eef3ff" font-size="21">
+<g font-family="Arial,sans-serif" font-size="15" font-weight="bold" letter-spacing="2">
+<text x="42" y="60" fill="#63ecc8">AI STUDIO CLI</text><text x="551" y="60" fill="#a3acc4" text-anchor="end">POWERSHELL</text></g>
+<path d="M42 81H551M42 260H551" stroke="#354059"/>
+<text x="42" y="121"><tspan fill="#63ecc8">❯ </tspan>aistudio video <tspan fill="#a9baff">--duration</tspan> 10</text>
+<text x="68" y="157"><tspan fill="#a9baff">--ref</tspan> boat.png <tspan fill="#a9baff">--ref</tspan> sunset.jpg</text>
+<text x="68" y="193"><tspan fill="#a9baff">--prompt</tspan> <tspan fill="#ffcd91">"A boat at sunset"</tspan></text>
+<text x="68" y="229"><tspan fill="#a9baff">--resolution</tspan> 1080p</text>
+<text x="42" y="300" fill="#abb9d8" font-size="18">2 references <tspan fill="#63ecc8"> → </tspan> 1 MP4 <tspan fill="#63ecc8"> + </tspan> JSON receipt</text>
+</g>
+<g transform="translate(600 39)" clip-path="url(#frame)">
+<path fill="url(#sky)" d="M0 0H480V155H0Z"/>
+<circle cx="324" cy="125" r="76" fill="#ffe99d"/>
+<path d="M0 130L65 87 163 140 213 147 270 154 374 144 454 109 480 111V165H0" fill="#885183"/>
+<path d="M0 132L37 121 136 150 261 158 411 141 480 119V180H0" fill="#433b76"/>
+<path fill="url(#sea)" d="M0 153H480V270H0Z"/>
+<path d="M250 154H399L364 159 386 163 299 168 373 171 310 178 355 181 286 189 328 193 272 198 323 203 268 211 314 217 188 224 263 213 223 207 280 199 233 192 300 183 262 178 308 172 263 167 325 161Z" fill="#ffb074" opacity=".88"/>
+<path d="M20 174H118M356 218H452M41 232H185M360 191H407M149 251H311" stroke="#b494d1" stroke-width="2"/>
+<path d="M79 213L321 205 267 217 113 221Z" fill="#131a47" opacity=".65"/>
+<path d="M129 176L215 85 253 184Z" fill="#fffbd6"/><path d="M215 85L192 188 255 181Z" fill="#f39c73"/>
+<path d="M80 155L204 182 322 143 266 205 133 211Z" fill="#fff5ce"/>
+<path d="M80 155L204 182 266 205 133 211Z" fill="#ed8c72"/><path d="M204 182L322 143 266 205Z" fill="#ffdc99"/>
+<path d="M83 62l11 3 10-9M129 70l8 2 8-6M111 44l8 2 9-7" stroke="#432e5b" stroke-width="3" fill="none"/>
+</g></svg>

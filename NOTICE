@@ -1,0 +1,13 @@
+AI Studio CLI • 0.1.0 • 2026-12-27
+License: GNU Affero General Public License v3.0. See LICENSE.
+
+Implementation references
+AIstudioProxyAPI contributors
+https://github.com/CJackHwang/AIstudioProxyAPI/tree/044c3db48e956097d4c509c87ebf0ecadb4e79e2
+GNU Affero General Public License v3.0
+The chat selectors and handling of virtualized turns in extension/studio.js
+refer to config/selectors.py and operations.py. This distribution implements
+a Windows CLI, a locally paired Edge extension and a recoverable job journal.
+
+Google AI Studio, Gemini and Microsoft Edge are names of their respective
+owners. This independent project is unaffiliated with Google and Microsoft.

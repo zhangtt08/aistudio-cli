@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aistudio-cli"
+version = "0.1.0"
+description = "Script Google AI Studio from a terminal or AI agent using one minimized Edge window."
+readme = "README.md"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.11"
+dependencies = ["Pillow>=11.3"]
+classifiers = ["Operating System :: Microsoft :: Windows", "Programming Language :: Python :: 3"]
+
+[project.urls]
+Repository = "https://github.com/zhangtt08/aistudio-cli"
+Issues = "https://github.com/zhangtt08/aistudio-cli/issues"
+
+[project.scripts]
+aistudio = "aistudio_cli.__main__:main"
+aistudio-cli = "aistudio_cli.__main__:main"
+
+[tool.setuptools]
+packages = ["aistudio_cli"]
+include-package-data = false
+
+[tool.setuptools.package-data]
+aistudio_cli = [
+    "extension/manifest.json", "extension/worker.js", "extension/studio.js",
+    "extension/turn-layout.js", "extension/audio-export.js"
+]
