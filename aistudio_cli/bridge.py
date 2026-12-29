@@ -11,7 +11,6 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from .jobs import Fault
-
 from .pair import require_pair
 
 PORT = 31947
@@ -24,10 +23,12 @@ def proof(secret, message):
 
 def job_deadline(job):
     if job.get("dry") or job.get("inspect") or job["mode"] == "models":
-        return 110 if job.get("files") else 80
-    if job["mode"] in ("doctor", "release"):
+        return 155 if job.get("files") else 80
+    if job["mode"] in ("doctor", "release", "verified"):
         return 12
-    return job.get("timeout", 60) + (65 if job.get("resume") else 120)
+    return job.get("timeout", 60) + (
+        145 if job.get("resume") else 300 if job.get("files") else 150
+    )
 
 
 def call(job, files, sink, journal, connect=42):
@@ -124,12 +125,14 @@ def call(job, files, sink, journal, connect=42):
                         or job.get("dry")
                         or job.get("inspect")
                         or job.get("resume")
-                        or job["mode"] in ("doctor", "models", "release")
+                        or job["mode"] in ("doctor", "models", "release", "verified")
                     ):
                         return self.reply(code=409)
                     journal("submitting", {})
                     s.committed = True
                 elif self.path == "/progress":
+                    if not (s.committed or job.get("resume")):
+                        return self.reply(code=409)
                     journal("waiting", data)
                 elif self.path == "/chunk":
                     if (
@@ -151,6 +154,9 @@ def call(job, files, sink, journal, connect=42):
                 self.reply()
             except (ConnectionError, TimeoutError):
                 return
+            except Fault as exc:
+                s.answer = {"error": exc.code}
+                self.reply(code=409)
             except Exception as exc:
                 s.answer = {"error": "local_" + type(exc).__name__}
                 self.reply(code=400)
@@ -183,9 +189,20 @@ def call(job, files, sink, journal, connect=42):
         if "error" in s.answer:
             code = s.answer["error"]
             hints = {
+                "background_tab_active": "Return to your original tab. Do not close the pending result.",
+                "edge_window_required": "Keep a normal signed-in Edge window open.",
+                "workspace_changed": "The temporary tab changed. Do not submit again. Check the pending ID.",
                 "extension_reload_required": "Reload AI Studio CLI in edge://extensions/ once. Keep the dedicated tab open. Resume the same job.",
                 "audio_export_unavailable": "The player does not offer an accessible file. Keep the original tab. Do not generate again.",
                 "placeholder_audio": "The audio player only returned a placeholder. Keep the tab and resume.",
+                "generation_failed": "The page reports a failure. For images the original tab is retained. Check status before any new generation.",
+                "quota": "The site reported a limit. Wait for it to reset. Do not repeat Run.",
+                "permission_denied": "The site denied this request. Check account and model access.",
+                "blocked_by_model": "The model declined the request. Do not retry automatically.",
+                "wrong_conversation": "Conversation changed. Check the original tab. No new request was sent by recovery.",
+                "upload_failed": "An input upload failed before Run. Check the file and connection.",
+                "media_access_denied": "Media access denied. Keep the original tab for recovery.",
+                "timeout": "Result not ready. Use resume with the same ID. Do not click Run again.",
                 "page_stalled": "The background page did not finish. Pause for the user before any foreground action.",
                 "foreground_required_render": "Pause for the user to display the dedicated tab, wait for the result and minimize it again. Then resume the job.",
                 "minimize_workspace": "Minimize the dedicated Edge window before continuing.",
@@ -202,5 +219,5 @@ def call(job, files, sink, journal, connect=42):
                 ),
             )
         if s.committed and "text" not in s.answer and not s.pos:
-            raise Fault("missing_result", "Keep workspace minimized. Use resume.")
+            raise Fault("missing_result", "Keep the background tab open. Use resume.")
         return s.answer

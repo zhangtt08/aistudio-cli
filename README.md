@@ -6,7 +6,7 @@
 
 ![Illustration of a terminal request turning two reference images into a video of a paper boat at sunset](docs/terminal.svg)
 
-Script Google AI Studio through your signed-in Microsoft Edge profile. A local extension drives one minimized window. The CLI returns JSON and saves the result to disk. No API key setup, cookie export or separate browser download.
+Script Google AI Studio through your signed-in Microsoft Edge profile. A local extension drives one temporary background tab. The CLI returns JSON and saves the result to disk. No API key setup, cookie export or separate browser download.
 
 ```powershell
 aistudio video --ref boat.png --ref sunset.jpg --duration 10 --resolution 1080p --prompt "The paper boat catches the wind and sails into the sunset." --out-file boat.mp4
@@ -20,16 +20,18 @@ aistudio video --ref boat.png --ref sunset.jpg --duration 10 --resolution 1080p 
 
 Use **Windows, Python 3.11+ and Microsoft Edge 120+**. You need permission to load an unpacked extension. For audio and video, put `ffmpeg` and `ffprobe` on PATH first. With WinGet, run `winget install -e --id Gyan.FFmpeg` and reopen PowerShell.
 
-### 1. Install the release in an isolated environment
+### 1. Install this checkout in an isolated environment
+
+Run from the source directory containing `pyproject.toml`. These steps target 0.2.1. Upgrade the CLI and extension together.
 
 ```powershell
 py -3 -m venv "$HOME\.venvs\aistudio"
 $env:Path = "$HOME\.venvs\aistudio\Scripts;$env:Path"
-python -m pip install https://github.com/zhangtt08/aistudio-cli/releases/download/v0.1.0/aistudio_cli-0.1.0-py3-none-any.whl
+python -m pip install .
 aistudio setup
 ```
 
-In a new terminal repeat the `$env:Path` line or call `& "$HOME\.venvs\aistudio\Scripts\aistudio.exe" doctor`. Developers can use `python -m pip install .` from a checkout.
+In a new terminal repeat the `$env:Path` line or call `& "$HOME\.venvs\aistudio\Scripts\aistudio.exe" doctor`. Run `aistudio setup` after upgrades and reload the extension in Edge.
 
 ### 2. Connect Edge once
 
@@ -43,7 +45,7 @@ aistudio models
 aistudio inspect video
 ```
 
-Look for `"connected": true`. A window state of `not_open` is normal before the first page command. The first connection can take about 30 seconds. Click the extension icon to wake it sooner.
+Look for `"connected": true`. The `background-tab` route should be present. `not_open` is normal between jobs. The first connection can take about 30 seconds. Click the extension icon to wake it sooner.
 
 ### 3. Try a short clip
 
@@ -77,9 +79,27 @@ aistudio video --help
 
 Use `--model` with an exact picker ID if a default changes. One image defaults to a first frame. Set `--task reference` for a single identity reference. Repeat `--ref` for several images. Inputs are local paths. Output names are relative to the outputs folder. The CLI refuses to overwrite unrelated files.
 
+## Image batches
+
+Save this example as `images.json`. Review paths before trusting any manifest. Relative input paths resolve from the manifest directory. Optional fields include `refs`, `resolution`, `model`, `out_file` and `take`. Use `prompt_file` instead of `prompt` for a local file.
+
+~~~json
+[
+  {"prompt":"A red paper boat in the rain","aspect":"1:1"},
+  {"prompt":"A green paper boat at dawn","aspect":"1:1"}
+]
+~~~
+
+~~~powershell
+aistudio batch images.json
+aistudio batch images.json --execute --max-new 2
+~~~
+
+The first command plans locally without sending data. The second serializes requests, verifies existing files, collects interrupted jobs and stops on the first error. Check the plan before continuing. The cap counts new requests per invocation. For recovery only, use `--execute --max-new 0`.
+
 ## Interrupted job?
 
-Keep the dedicated tab open and minimized. Find the job ID in stderr, the error JSON or `doctor` → `pending`. Replace `JOB_ID` below.
+Keep a normal Edge window open. The extension creates an inactive temporary tab and closes it after the file passes local verification. A pending result keeps its tab. If you switch to the tab, return to another tab before resuming. A cleanup value of `detached` means control was relinquished. For `pending`, resume the original job to acknowledge a saved file. Find the job ID in stderr, the error JSON or `doctor` → `pending`. Replace `JOB_ID` below.
 
 ```powershell
 aistudio status JOB_ID
@@ -93,10 +113,10 @@ Resume collects the existing result. Recovery requires the original tab, a saved
 | Signal | Next step |
 | --- | --- |
 | `extension_offline` | Check the loaded folder and Edge profile. Click the extension icon while `doctor` is waiting. After an upgrade, run `aistudio setup` and reload the extension. |
-| `login_required` or `workspace_changed` | Sign in manually in the intended profile. Keep the dedicated window separate with exactly one tab. |
+| `login_required` or `workspace_changed` | Sign in manually in the intended profile. Leave the temporary tab in its original window. |
 | `billing_unknown`, `permission_denied` or `quota` | Check the website manually. Stop if access is unavailable. |
 | `model_unavailable` or a control error | Check `models` and `inspect`. The supported page labels are primarily English. Website changes can break automation. |
-| `foreground_required_render` | Show the dedicated tab yourself, let the result render, minimize it again and resume. |
+| `foreground_required_render` | Show the dedicated tab yourself, let the result render, switch back to your original tab and resume. |
 
 The extension uses the page controls, a paired loopback bridge and a local job journal. No hosted relay. Read [what leaves your machine](SECURITY.md) before connecting an agent. This independent project is unaffiliated with Google or Microsoft. Use it only where permitted.
 

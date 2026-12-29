@@ -8,11 +8,14 @@ import os
 import re
 import subprocess
 import sys
+import time
+from contextlib import nullcontext
 from pathlib import Path
 
-from . import jobs as j, __version__
-from .jobs import Fault
+from . import __version__
+from . import jobs as j
 from .bridge import CHUNK, call
+from .jobs import Fault
 from .pair import setup
 
 
@@ -35,7 +38,11 @@ def public_result(result):
     if "job" not in result:
         return result
     job = result["job"]
-    view = {k: job[k] for k in ("id", "state", "updated", "error") if k in job}
+    view = {
+        k: job[k]
+        for k in ("id", "state", "updated", "error", "run_clicked", "collection_errors")
+        if k in job
+    }
     view.update(
         model=job["request"]["model"],
         mode=job["request"]["mode"],
@@ -77,7 +84,7 @@ OUTPUT = j.OUT
 def parser():
     p = CommandParser(
         prog="aistudio",
-        description="Microsoft Edge / Google AI Studio. Single minimized workspace. JSON output.",
+        description="Microsoft Edge / Google AI Studio. Temporary background tab. JSON output.",
     )
     p.add_argument("--version", action="version", version=__version__)
     sub = p.add_subparsers(required=True, dest="op")
@@ -88,6 +95,16 @@ def parser():
         "--rotate",
         action="store_true",
         help="Replace the local pairing key and reload the extension manually",
+    )
+    b = sub.add_parser(
+        "batch", help="Plan an image array locally. Pass --execute to run serially."
+    )
+    b.add_argument("manifest", type=Path)
+    b.add_argument("--execute", action="store_true")
+    b.add_argument("--timeout", type=int, default=420)
+    b.add_argument("--connect", type=int, default=42)
+    b.add_argument(
+        "--max-new", type=int, help="Maximum number of fresh submissions in this batch"
     )
     for name in [
         "doctor",
@@ -336,7 +353,8 @@ def convert(source, out, mode, settings):
             img.load()
             if img.width < 128 or img.height < 128:
                 raise Fault("invalid_image", "Image too small.")
-            img.save(temp, "PNG")
+            # Retain the legacy encoder for byte-exact recovery of old receipts.
+            img.save(temp, "PNG", compress_level=settings.get("_png_level", 1))
             media = dict(width=img.width, height=img.height, source_format=img.format)
     elif mode in ("music", "tts"):
         proc = subprocess.run(
@@ -385,18 +403,281 @@ def convert(source, out, mode, settings):
     return src, media
 
 
-def run(a):
+def batch(a):
+    """Validate the entire image list before any network I/O. Fail closed."""
+    path = a.manifest.resolve(strict=True)
+    if not path.is_file() or path.stat().st_size > 4194304:
+        raise Fault("invalid_batch", "Use a UTF-8 JSON array up to 4 MiB.")
+    try:
+        rows = json.loads(path.read_text("utf-8-sig"))
+    except (ValueError, UnicodeError) as exc:
+        raise Fault("invalid_batch", "Invalid UTF-8 JSON.") from exc
+    if not isinstance(rows, list) or not rows:
+        raise Fault("invalid_batch", "Expected a non-empty JSON array.")
+    allowed = {
+        "prompt",
+        "prompt_file",
+        "refs",
+        "aspect",
+        "model",
+        "resolution",
+        "out_file",
+        "take",
+    }
+    plan, keys, outputs = [], set(), set()
+    base = parser().parse_args(["image", "--prompt", "placeholder"])
+    started = time.monotonic()
+    with j.exclusive():
+        for n, row in enumerate(rows, 1):
+            bad = Fault("invalid_batch", f"Check fields in image row {n}.")
+            if (
+                not isinstance(row, dict)
+                or row.keys() - allowed
+                or ("prompt" in row) == ("prompt_file" in row)
+            ):
+                raise bad
+            if any(
+                not isinstance(v, str) or not v.strip()
+                for k, v in row.items()
+                if k not in {"take", "refs"}
+            ):
+                raise bad
+            refs = row.get("refs", [])
+            if not isinstance(refs, list) or any(
+                not isinstance(x, str) or not x for x in refs
+            ):
+                raise bad
+            if type(row.get("take", 1)) is not int:
+                raise bad
+            args = argparse.Namespace(**vars(base))
+            args.prompt = row.get("prompt")
+            args.prompt_file = (
+                path.parent / row["prompt_file"] if "prompt_file" in row else None
+            )
+            args.files = [path.parent / x for x in refs]
+            args.out_file = Path(row["out_file"]) if "out_file" in row else None
+            args.timeout = a.timeout
+            args.connect = a.connect
+            for k in ("take", "aspect", "resolution", "model"):
+                if k in row:
+                    setattr(args, k, row[k])
+            spec, _, draft = prepare(args)
+            if any(not item["mime"].startswith("image/") for item in spec["files"]):
+                raise bad
+            key = draft["id"]
+            old = j.load(key)
+            output = destination(Path((old or draft)["output"]), "image", key)
+            if key in keys or output in outputs:
+                raise Fault(
+                    "duplicate_row",
+                    f"Row {n} repeats a request or file. Use distinct takes and paths.",
+                )
+            keys.add(key)
+            outputs.add(output)
+            if output.exists():
+                if not old or old.get("media", {}).get("sha256") != j.fingerprint(
+                    output
+                ):
+                    raise Fault("output_conflict", f"Conflicting file in row {n}.")
+                action = "reuse"
+            else:
+                action = "resume" if old else "new"
+            plan.append((args, dict(row=n, id=key, action=action)))
+        if not 2 <= a.connect <= 180:
+            raise Fault("bad_connect", "Use 2..180.")
+        new_count = sum(view["action"] == "new" for _, view in plan)
+        if not a.execute:
+            return dict(submitted=False, new_count=new_count, rows=[v for _, v in plan])
+        if a.max_new is not None and new_count > a.max_new:
+            raise Fault("batch_limit", "More new jobs than --max-new. Check the plan.")
+        completed = []
+        for args, view in plan:
+            key = view["id"]
+            print(
+                f"row={view['row']} job={key} phase={view['action']}",
+                file=sys.stderr,
+                flush=True,
+            )
+            if view["action"] == "resume":
+                args = argparse.Namespace(
+                    op="resume", id=key, timeout=a.timeout, connect=a.connect
+                )
+            r = run(args, locked=True, expected=key)
+            if r.get("cleanup") == "pending":
+                err = Fault(
+                    "cleanup_pending", "Result saved. Resume this ID to finish cleanup."
+                )
+                err.job_id = key
+                raise err
+            output = str(Path(r["job"]["output"]).relative_to(OUTPUT))
+            completed.append(
+                {
+                    **view,
+                    "output": output,
+                    "submitted": r["submitted"],
+                    "cleanup": r["cleanup"],
+                    "elapsed_s": r["elapsed_s"],
+                }
+            )
+        return dict(
+            rows=completed,
+            new_count=new_count,
+            submitted=any(x["submitted"] for x in completed),
+            elapsed_s=round(time.monotonic() - started, 3),
+        )
+
+
+# A recovery attempt may only read the same tab or saved conversation.
+# Never replay a prompt, upload or Run, even after a disconnected bridge.
+IMAGE_READ_ERRORS = {
+    "foreground_required_render",
+    "minimize_workspace",
+    "timeout",
+    "page_stalled",
+    "media_fetch_failed",
+    "generation_failed",
+    "empty_result",
+    "missing_result",
+    "short_result",
+}
+FINAL_ERRORS = {"blocked_by_model", "quota", "permission_denied"}
+
+
+def collect_result(exchange, spec, files, part, save, job):
+    key = job["id"]
+    image = spec["mode"] == "image"
+    # An explicit resume keeps its own timeout. Fresh jobs get bounded
+    # read-only recovery: one usual collection and one late result check.
+    retries = 2 if image and not spec.get("resume") else 0
+    refreshed = False
+    request = spec
+    for attempt in range(retries + 1):
+        try:
+            result = exchange(request, [] if attempt else files, part, save)
+            if image and (
+                not part.is_file()
+                or not part.stat().st_size
+                or result.get("bytes") != part.stat().st_size
+            ):
+                raise Fault("short_result", "Incomplete image transfer.")
+            return result
+        except Fault as failure:
+            if (
+                attempt >= retries
+                or job["state"] not in ("submitting", "waiting")
+                or failure.code not in IMAGE_READ_ERRORS
+            ):
+                raise
+            # A persistent error is not a reason to keep retrying the UI.
+            if attempt and failure.code == "generation_failed":
+                raise
+            if part.exists():
+                if part.is_symlink():
+                    raise Fault("unsafe_output", "Refusing linked partial.")
+                part.rename(
+                    part.with_name(part.name + ".interrupted-" + str(time.time_ns()))
+                )
+            history = job.setdefault("collection_errors", [])
+            history.append(failure.code)
+            j.record(job, collection_errors=history[-2:])
+            print(
+                f"job={key} phase=collecting attempt={attempt + 1} reason={failure.code}",
+                file=sys.stderr,
+                flush=True,
+            )
+            request = dict(
+                id=key,
+                mode="image",
+                model=spec["model"],
+                resume=True,
+                reuse=True,
+                timeout=120 if not attempt else 100,
+                settings=job["request"]["settings"],
+            )
+            if job.get("url"):
+                request["url"] = job["url"]
+            # Refresh at most once. Never navigate an unsaved tab, never
+            # refresh for a generic alert or while the page reports Stop.
+            if (
+                not refreshed
+                and request.get("url")
+                and failure.code
+                in {"timeout", "foreground_required_render", "media_fetch_failed"}
+            ):
+                refreshed = True
+                try:
+                    ready = exchange(
+                        dict(request, reloadSaved=True, timeout=15), [], part, save
+                    )
+                except Fault as refresh:
+                    if refresh.code not in (
+                        "saved_view_reloading",
+                        "still_generating",
+                        "timeout",
+                    ):
+                        raise
+                    time.sleep(1.4)
+                else:
+                    # The image can finish between the timeout and refresh check.
+                    if (
+                        not part.is_file()
+                        or not part.stat().st_size
+                        or ready.get("bytes") != part.stat().st_size
+                    ):
+                        raise Fault("short_result", "Incomplete recovery transfer.")
+                    return ready
+            elif attempt:
+                time.sleep(1)
+    raise AssertionError("unreachable")
+
+
+def run(a, *, locked=False, expected=None):
+    if a.op == "batch":
+        return batch(a)
     if a.op == "setup":
         with j.exclusive():
             return setup(a.rotate)
     if a.op == "help":
         return {
-            "commands": list(MODELS),
+            "commands": [
+                "doctor",
+                "models",
+                "inspect",
+                "batch",
+                "status",
+                "resume",
+                "release",
+                *MODELS,
+            ],
             "note": "Use <command> --help. models and inspect query the signed-in website.",
         }
 
+    started = time.monotonic()
+
     def exchange(job, files=None, part=None, journal=None):
+        if part is not None:
+            job = dict(job, verifyLocal=True)
         return call(job, files or [], part, journal, connect=a.connect)
+
+    def finish_local(job, reused, submitted):
+        cleanup = None
+        if job.get("awaiting_verification"):
+            try:
+                ack = call(
+                    dict(mode="verified", id=job["id"]), [], None, None, connect=8
+                )
+                cleanup = ack["cleanup"]
+                j.record(job, awaiting_verification=False)
+            except (Fault, OSError, KeyError):
+                # The file is already durable. Retrying resume can only acknowledge it.
+                cleanup = "pending"
+        return dict(
+            job=job,
+            reused=reused,
+            submitted=submitted,
+            cleanup=cleanup,
+            elapsed_s=round(time.monotonic() - started, 3),
+        )
 
     if not 2 <= a.connect <= 180:
         raise Fault("bad_connect", "Use 2..180.")
@@ -406,7 +687,7 @@ def run(a):
             raise Fault("unknown_job", "Check ID.")
         if a.op == "status":
             return dict(job=old, exists=Path(old["output"]).is_file())
-    with j.exclusive():
+    with nullcontext() if locked else j.exclusive():
         if a.op == "doctor":
             return exchange({"mode": "doctor"})
         if a.op == "models":
@@ -455,6 +736,8 @@ def run(a):
                 )
             job = j.load(job["id"]) or job
         key = job["id"]
+        if expected is not None and key != expected:
+            raise Fault("input_changed", "Batch input changed after preflight.")
         out = destination(Path(job["output"]), mode, key)
         part = out.with_name("." + key + ".partial")
         if part.is_symlink():
@@ -464,7 +747,26 @@ def run(a):
                 raise Fault("output_conflict", "Choose another output. No overwrite.")
             if job["state"] != "complete":
                 j.record(job, state="complete", error=None)
-            return dict(job=job, reused=True, submitted=False)
+            return finish_local(job, reused=True, submitted=False)
+        if a.op == "resume" and mode in ("image", "tts", "music"):
+            stage = out.with_name("." + part.stem + ".verified" + out.suffix)
+            if stage.is_symlink():
+                raise Fault("unsafe_output", "Refusing linked staging file.")
+            if stage.is_file() and job["state"] in ("verified", "received"):
+                # A crash between the verified journal write and final rename
+                # should cost neither another download nor another conversion.
+                if job["state"] == "verified" and j.fingerprint(stage) == job.get(
+                    "media", {}
+                ).get("sha256"):
+                    stage.rename(out)
+                    j.record(job, state="complete", error=None)
+                    if part.is_file() and not part.is_symlink():
+                        part.unlink()
+                    return finish_local(job, reused=True, submitted=False)
+                # Preserve unexpected bytes. Rebuild only from the original transfer.
+                stage.rename(
+                    stage.with_name(stage.name + ".interrupted-" + str(time.time_ns()))
+                )
         if a.op != "resume" and job["state"] != "new":
             raise Fault(
                 "already_submitted",
@@ -475,10 +777,17 @@ def run(a):
             j.ensure_tools()
 
         def save(state, data):
+            if data.get("phase") == "run_clicked":
+                job["run_clicked"] = True
             url = data.get("url")
             if url and re.fullmatch(
                 r"https://aistudio\.google\.com/(prompts|music)/[\w-]{10,160}", url
             ):
+                if mode == "image" and job.get("url") and job["url"] != url:
+                    raise Fault(
+                        "wrong_conversation",
+                        "Image conversation changed. Check the original tab.",
+                    )
                 job["url"] = url
             if state == "submitting":
                 if any(
@@ -499,7 +808,7 @@ def run(a):
                             part.name + ".interrupted-" + str(os.stat(part).st_mtime_ns)
                         )
                     )
-                result = exchange(spec, files, part, save)
+                result = collect_result(exchange, spec, files, part, save, job)
                 if "text" in result:
                     with part.open("x", encoding="utf8", newline="") as f:
                         f.write(result["text"])
@@ -507,9 +816,18 @@ def run(a):
                     "bytes", part.stat().st_size
                 ):
                     raise Fault("short_result", "Incomplete download.")
+                if result.get("awaitingVerification"):
+                    job["awaiting_verification"] = True
                 job["received"] = part.stat().st_size
                 save("received", result)
-            src, media = convert(part, out, mode, spec["settings"])
+            settings = spec["settings"]
+            if mode == "image":
+                prior = job.get("media")
+                level = prior.get("png_level", 6) if prior else 1
+                settings = dict(settings, _png_level=level)
+            src, media = convert(part, out, mode, settings)
+            if mode == "image":
+                media["png_level"] = level
             if job.get("media") and job["media"]["sha256"] != media["sha256"]:
                 raise Fault("recovery_mismatch", "Recovered media differs.")
             j.record(job, state="verified", media=media)
@@ -517,7 +835,7 @@ def run(a):
             if src != part:
                 part.unlink()
             j.record(job, state="complete", error=None)
-            return dict(job=job, submitted=a.op != "resume", reused=False)
+            return finish_local(job, submitted=a.op != "resume", reused=False)
         except Exception as e:
             if (
                 getattr(e, "code", None) in ("placeholder_audio", "audio_decode")
@@ -525,9 +843,25 @@ def run(a):
             ):
                 job.pop("received", None)
                 j.record(job, state="waiting")
+            if job["state"] == "received" and job.get("awaiting_verification"):
+                # A corrupt payload must not trap resume in the same local decode.
+                job.pop("received", None)
+                job["state"] = "waiting"
+                stage = out.with_name("." + part.stem + ".verified" + out.suffix)
+                if (
+                    stage.is_file()
+                    and not stage.is_symlink()
+                    and getattr(e, "code", "") != "stale_stage"
+                ):
+                    stage.rename(
+                        stage.with_name(stage.name + ".invalid-" + str(time.time_ns()))
+                    )
             if job["state"] != "new":
                 j.record(job, error=getattr(e, "code", type(e).__name__))
                 e.job_id = key
+                e.has_saved_url = bool(job.get("url"))
+                e.run_clicked = job.get("run_clicked")
+                e.phase = job["state"]
             raise
 
 
@@ -545,7 +879,12 @@ def main(argv=None):
             error=code,
             id=key,
             hint=str(exc) if isinstance(exc, Fault) else "Check files and job state.",
-            recovery="resume " + key if key else None,
+            recovery="resume " + key
+            if key and code not in FINAL_ERRORS | {"no_saved_tab", "wrong_conversation"}
+            else None,
+            phase=getattr(exc, "phase", None),
+            has_saved_url=getattr(exc, "has_saved_url", None),
+            run_clicked=getattr(exc, "run_clicked", None),
         )
         if os.environ.get("AISTUDIO_CLI_DEBUG") == "1":
             raise

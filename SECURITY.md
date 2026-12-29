@@ -15,7 +15,7 @@ Use a trusted Windows account and a single Edge profile. Anyone who can run comm
 
 ## Extension permissions
 
-- `scripting` and host access to `https://aistudio.google.com/*` allow interaction with the dedicated tab. A layout helper temporarily handles visibility callbacks for chat turns while minimized. Audio export can temporarily intercept a download click in that tab.
+- `scripting` and host access to `https://aistudio.google.com/*` allow interaction with the dedicated tab. A layout helper temporarily handles visibility callbacks for chat turns in a background tab. Audio export can temporarily intercept a download click in that tab.
 - `storage` keeps workspace identifiers in extension session storage. `alarms` wakes the worker to poll for local commands.
 - The loopback host permission covers `http://127.0.0.1/*`. Extension-page network policy limits connections to the bridge port. No cookie permission, profile export, remote debugging or broad access to all websites is required.
 

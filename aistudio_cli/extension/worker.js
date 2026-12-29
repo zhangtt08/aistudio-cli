@@ -78,97 +78,132 @@ function checkJob(job) {
   )
     throw Error("invalid_mode");
 }
-async function acquire(job) {
-  let old = (await chrome.storage.session.get("workspace")).workspace;
-  let w =
-    old &&
-    (await chrome.windows.get(old.win, { populate: true }).catch(() => null));
-  let t = w?.tabs.find((tab) => tab.id === old.tab);
-  if (w && (!t || w.tabs.length !== 1)) throw Error("workspace_changed");
-  if (w && w.state !== "minimized") throw Error("minimize_workspace");
-  if (t && !(t.url || t.pendingUrl || "").startsWith(STUDIO + "/"))
+// The only permitted target is an inactive tab created by this worker.
+// An existing Edge window is required. Never create, focus or resize a window.
+async function lookup(space) {
+  if (!space) return null;
+  return chrome.tabs.get(space.tab).catch(() => null);
+}
+function studioURL(url) {
+  return !!url?.startsWith(STUDIO + "/");
+}
+async function checkWorkspace(space, collecting = false) {
+  const t = await lookup(space);
+  if (!t || t.incognito || t.windowId !== space.win || !space.temporary ||
+      !studioURL(t.url) || (t.pendingUrl && !studioURL(t.pendingUrl)))
     throw Error("workspace_changed");
-  if (
-    job.resume &&
-    job.url &&
-    old?.key === job.id &&
-    t?.url?.split(/[?#]/)[0] === job.url
-  )
-    job.reuse = true;
-  if (job.reuse && (!t || old.key !== job.id)) throw Error("no_saved_tab");
-  if (old?.pending && t && old.key !== job.id)
-    throw Error("pending_job:" + old.key);
-  const dest =
-    job.url ||
-    STUDIO +
-      (job.mode === "build"
-        ? "/apps"
-        : "/prompts/new_chat?model=" + encodeURIComponent(job.model));
-  if (!w) {
-    w = await chrome.windows.create({
-      url: dest,
-      type: "normal",
-      state: "minimized",
-      focused: false,
+  if (t.active && !collecting) throw Error("background_tab_active");
+  return t;
+}
+async function forget(space) {
+  const stored = (await chrome.storage.session.get("workspace")).workspace;
+  if (!stored || stored.tab !== space.tab || stored.key !== space.key) return "detached";
+  await chrome.storage.session.remove("workspace");
+  // Keep user-activated, moved or navigated tabs. Verify an isolated-world
+  // ownership marker in the very document that received the command.
+  try {
+    const t = await checkWorkspace(space);
+    if (t.pendingUrl || t.pinned || space.touched) return "detached";
+    const [owner] = await chrome.scripting.executeScript({
+      target: { tabId: t.id },
+      func: () => globalThis.__studioOwner,
     });
-    t = w.tabs[0];
-    if (w.state !== "minimized")
-      await chrome.windows.update(w.id, { state: "minimized", focused: false });
-  } else if (!job.reuse) {
-    if (t.url === dest) await chrome.tabs.reload(t.id);
-    else await chrome.tabs.update(t.id, { url: dest });
+    if (!space.owner || owner?.result !== space.owner) return "detached";
+    const fresh = await checkWorkspace(space);
+    if (fresh.pendingUrl || fresh.pinned || fresh.url !== t.url) return "detached";
+    await chrome.tabs.remove(t.id);
+    return "closed";
+  } catch {
+    return "detached";
   }
-  current.space = { win: w.id, tab: t.id, key: job.id, pending: !!job.reuse };
-  await chrome.storage.session.set({ workspace: current.space });
-  const layout =
-    ["image", "chat", "video", "agent"].includes(job.mode) &&
-    !job.inspect &&
-    !job.dry;
-  if (!job.reuse) await sleep(layout ? 90 : 600);
-  for (let i = 0; i < 110; i++) {
+}
+async function acquire(job) {
+  const old = (await chrome.storage.session.get("workspace")).workspace;
+  let t = await lookup(old);
+  if (old?.pending && (!job.resume || old.key !== job.id))
+    throw Error("pending_job:" + old.key);
+  const same = t && old.key === job.id && job.resume;
+  if (same && !job.url) {
+    await checkWorkspace(old);
+    const [mark] = await chrome.scripting.executeScript({
+      target: { tabId: t.id }, func: () => globalThis.__studioOwner,
+    });
+    if (!old.owner || mark?.result !== old.owner) throw Error("no_saved_tab");
+  }
+  if (job.reuse && !same && !job.url) throw Error("no_saved_tab");
+  if (t && !same) {
+    await forget(old);
+    t = null;
+  }
+  const dest = job.url || STUDIO + (job.mode === "build"
+    ? "/apps" : "/prompts/new_chat?model=" + encodeURIComponent(job.model));
+  if (t) {
+    await checkWorkspace(old);
+    // Failed downloads stay bound to the same conversation, never navigate
+    // an unrelated document. Recovery is read-only and cannot press Run.
+    if (job.url && t.url.split(/[?#]/)[0] !== job.url) throw Error("wrong_conversation");
+    current.space = old;
+    current.space.delivered = false;
+    current.space.pending = true;
+    await chrome.storage.session.set({workspace: current.space});
+  } else {
+    const windows = await chrome.windows.getAll({ windowTypes: ["normal"] });
+    const normal = windows.filter(w => !w.incognito);
+    const w = normal.find(w => w.focused) || normal[0];
+    if (!w) throw Error("edge_window_required");
+    t = await chrome.tabs.create({ windowId: w.id, url: dest, active: false });
+    current.space = { tab: t.id, win: w.id, temporary: true, key: job.id,
+      pending: !!job.resume, owner: crypto.randomUUID() };
+    await chrome.storage.session.set({ workspace: current.space });
+    if (t.active) throw Error("background_tab_active");
+    if (["tts", "music", "video"].includes(job.mode)) await chrome.tabs.update(t.id, { muted: true });
+  }
+  const layout = ["image", "chat", "video", "agent"].includes(job.mode)
+    && !job.inspect && !job.dry;
+  const deadline = Date.now() + 45000;
+  let injected;
+  while (Date.now() < deadline) {
     const info = await chrome.tabs.get(t.id);
-    if (info.url?.startsWith("https://accounts.google.com/"))
-      throw Error("login_required");
-    if (
-      layout &&
-      info.url?.startsWith(STUDIO + "/prompts/") &&
-      (!job.url || info.url.startsWith(job.url)) &&
-      (!current.layout || info.status === "complete")
-    ) {
-      const result = await chrome.scripting
-        .executeScript({
-          world: "MAIN",
-          target: { tabId: t.id },
-          injectImmediately: true,
+    if (info.active) throw Error("background_tab_active");
+    if (info.url?.startsWith("https://accounts.google.com/")) throw Error("login_required");
+    if (studioURL(info.url) && !info.pendingUrl &&
+        (!job.url || info.url.split(/[?#]/)[0] === job.url)) {
+      if (layout && info.url.startsWith(STUDIO + "/prompts/") && !injected) {
+        const result = await chrome.scripting.executeScript({
+          world: "MAIN", target: { tabId: t.id }, injectImmediately: true,
           files: ["turn-layout.js"],
-        })
-        .catch(() => []);
-      current.layout = !!result.length;
+        }).catch(() => []);
+        injected = result[0]?.documentId;
+        current.layout = !!injected;
+      }
+      // The app often has interactive controls long before the last resource loads.
+      const [doc] = await chrome.scripting.executeScript({
+        target: { tabId: t.id }, injectImmediately: true,
+        func: owner => {
+          globalThis.__studioOwner = owner;
+          return document.readyState !== "loading";
+        }, args: [current.space.owner],
+      }).catch(() => []);
+      if (doc?.result) {
+        if (injected && injected !== doc.documentId) { injected = null; continue; }
+        current.documentId = doc.documentId;
+        return t.id;
+      }
     }
-    if (
-      info.status === "complete" &&
-      info.url?.startsWith(STUDIO + "/") &&
-      (!job.url || info.url.startsWith(job.url))
-    )
-      return t.id;
-    await sleep(400);
+    await sleep(180);
   }
   throw Error("page_timeout");
 }
-async function ensureQuiet() {
-  const w = await chrome.windows.get(current.space.win, { populate: true });
-  if (
-    w.state !== "minimized" ||
-    w.tabs.length !== 1 ||
-    w.tabs[0].id !== current.space.tab
-  )
-    throw Error("minimize_workspace");
-}
+chrome.tabs.onActivated.addListener(({tabId}) => {
+  if (current?.space?.tab === tabId) current.space.touched = true;
+});
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   if (
     !current?.space ||
     sender.tab?.id !== current.space.tab ||
     sender.frameId !== 0 ||
+    sender.documentId !== current.documentId ||
+    msg.requestId !== current.requestId ||
     !sender.url?.startsWith(STUDIO + "/")
   )
     return false;
@@ -184,7 +219,10 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   )
     return false;
   (async () => {
-    await ensureQuiet();
+    const reading = ["progress", "chunk", "heartbeat"].includes(msg.kind) &&
+      (current.space.pending || current.job.resume);
+    if (msg.kind !== "chunk" || !reading) await checkWorkspace(current.space, reading);
+    if (!current || msg.requestId !== current.requestId) throw Error("stale_message");
     if (msg.kind === "exportAudio") {
       if (
         !["tts", "music"].includes(current.job.mode) ||
@@ -226,34 +264,39 @@ async function poll() {
     current = await claim();
     if (!current) return;
     const job = current.job;
+    current.requestId = crypto.randomUUID();
+    hotUntil = Date.now() + 15000;
     await chrome.action.setBadgeText({ text: "…" });
     if (job.mode === "doctor") {
       const s = (await chrome.storage.session.get("workspace")).workspace;
-      const w = s && (await chrome.windows.get(s.win).catch(() => null));
+      const tab = await lookup(s);
       await send("done", {
-        connected: true,
-        version: chrome.runtime.getManifest().version,
-        window: w?.state || "not_open",
-        pending: s?.pending && w ? s.key : null,
+        connected: true, version: chrome.runtime.getManifest().version,
+        route: "background-tab", window: !tab ? "not_open" : tab.active ? "active" : "background",
+        pending: s?.pending ? s.key : null, awaitingVerification: !!s?.delivered,
       });
       return;
     }
-    if (job.mode === "release") {
+    if (job.mode === "release" || job.mode === "verified") {
       const { workspace } = await chrome.storage.session.get("workspace");
-      if (!workspace || workspace.key !== job.id)
+      if (!workspace && job.mode === "verified") {
+        await send("done", {cleanup: "absent"});
+        return;
+      }
+      if (!workspace || workspace.key !== job.id ||
+          (job.mode === "verified" && !workspace.delivered))
         throw Error("wrong_pending_id");
-      workspace.pending = false;
-      await chrome.storage.session.set({ workspace });
-      await send("done", { released: job.id, submitted: false });
+      const cleanup = await forget(workspace);
+      await send("done", { released: job.id, submitted: false, cleanup });
       return;
     }
     checkJob(job);
     timer = setInterval(() => send("heartbeat").catch(() => {}), 7000);
     const id = await acquire(job);
-    await ensureQuiet();
+    await checkWorkspace(current.space, false);
     await chrome.scripting.executeScript({
-      target: { tabId: id },
-      files: ["studio.js"],
+      target: { tabId: id, documentIds: [current.documentId] },
+      injectImmediately: true, files: ["studio.js"],
     });
     const limit =
       job.dry || job.inspect || job.mode === "models"
@@ -265,7 +308,7 @@ async function poll() {
     let data;
     try {
       data = await Promise.race([
-        chrome.tabs.sendMessage(id, { exec: job }, { frameId: 0 }),
+        chrome.tabs.sendMessage(id, { exec: job, requestId: current.requestId }, { documentId: current.documentId }),
         new Promise((_, reject) => {
           deadline = setTimeout(
             () => reject(Error("page_stalled")),
@@ -277,34 +320,34 @@ async function poll() {
       clearTimeout(deadline);
     }
     if (!data || data.error) throw Error(data?.error || "empty_result");
-    await send("done", data);
-    current.space.pending = false;
-    await chrome.storage.session.set({ workspace: current.space });
+    if (current.space.pending && job.verifyLocal) {
+      current.space.delivered = true;
+      await chrome.storage.session.set({ workspace: current.space });
+      data.awaitingVerification = true;
+      await send("done", data);
+    } else {
+      if (!current.space.pending) data.cleanup = await forget(current.space);
+      await send("done", data);
+      if (current.space.pending) await forget(current.space);
+    }
   } catch (e) {
     if (current) {
       let err = String(e.message || "bridge_error");
       if (!/^[a-zA-Z0-9_./: -]{1,130}$/.test(err))
         err = "edge_operation_failed";
-      await send("error", { error: err }).catch(() => {});
-      if (
-        current.space &&
-        [
-          "permission_denied",
-          "quota",
-          "generation_failed",
-          "blocked_by_model",
-        ].includes(err)
-      ) {
-        current.space.pending = false;
-        await chrome.storage.session.set({ workspace: current.space });
+      if (current.space && (!current.space.pending ||
+          ["permission_denied", "quota", "blocked_by_model"].includes(err) ||
+          (err === "generation_failed" && current.job.mode !== "image"))) {
+        await forget(current.space).catch(() => {});
       }
+      await send("error", { error: err }).catch(() => {});
     }
   } finally {
     if (timer) clearInterval(timer);
-    if (current?.layout && current?.space) {
+    if (current?.layout && current?.space && current.documentId) {
       await chrome.scripting
         .executeScript({
-          target: { tabId: current.space.tab },
+          target: { tabId: current.space.tab, documentIds: [current.documentId] },
           world: "MAIN",
           func: () => {
             window[Symbol.for("ai-studio-cli.layout")]?.();
@@ -312,7 +355,10 @@ async function poll() {
         })
         .catch(() => {});
     }
-    if (current) await chrome.action.setBadgeText({ text: "" });
+    if (current) {
+      hotUntil = Date.now() + 15000;
+      await chrome.action.setBadgeText({ text: "" }).catch(() => {});
+    }
     current = null;
     busy = false;
   }
@@ -325,5 +371,10 @@ chrome.runtime.onInstalled.addListener(start);
 chrome.runtime.onStartup.addListener(start);
 chrome.alarms.onAlarm.addListener(poll);
 chrome.action.onClicked.addListener(poll);
-setInterval(poll, 2000);
-poll();
+let hotUntil = 0;
+async function tick() {
+  try { await poll(); } finally {
+    setTimeout(tick, Date.now() < hotUntil ? 220 : 1800);
+  }
+}
+tick();

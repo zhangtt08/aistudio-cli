@@ -6,7 +6,7 @@
 
 ![工作流示意图，两张参考图生成一段纸船驶向落日的视频](docs/terminal.svg)
 
-复用你在 Edge 中登录的 Google AI Studio。扩展只操作一个专用的最小化窗口，命令行返回 JSON，结果直接写到本地。无需配置 API 密钥、导出 Cookie 或额外安装浏览器。
+复用你在 Edge 中登录的 Google AI Studio。扩展只创建临时后台标签，命令行返回 JSON，结果直接写到本地。无需配置 API 密钥、导出 Cookie 或额外安装浏览器。
 
 ```powershell
 aistudio video --ref boat.png --ref sunset.jpg --duration 10 --resolution 1080p --prompt "纸船扬帆，沿着水面上的金色倒影驶向落日。" --out-file boat.mp4
@@ -22,10 +22,12 @@ aistudio video --ref boat.png --ref sunset.jpg --duration 10 --resolution 1080p 
 
 ### 第一步　安装
 
+以下步骤适用于 0.2.1 源码。请在包含 pyproject.toml 的目录运行。升级时同步更新 CLI 与扩展。
+
 ```powershell
 py -3 -m venv "$HOME\.venvs\aistudio"
 $env:Path = "$HOME\.venvs\aistudio\Scripts;$env:Path"
-python -m pip install https://github.com/zhangtt08/aistudio-cli/releases/download/v0.1.0/aistudio_cli-0.1.0-py3-none-any.whl
+python -m pip install .
 aistudio setup
 ```
 
@@ -43,7 +45,7 @@ aistudio models
 aistudio inspect video
 ```
 
-看到 `"connected": true` 即已连上扩展。第一次打开工作页之前，`not_open` 属于正常状态。首次连接可能要等约 30 秒，点击扩展图标可立即唤醒。
+看到 `"connected": true` 即已连上扩展。确认 route 为 `background-tab`。任务之间显示 `not_open` 属于正常状态。首次连接可能要等约 30 秒，点击扩展图标可立即唤醒。
 
 ### 第三步　试一条 3 秒视频
 
@@ -77,24 +79,43 @@ aistudio video --help
 
 模型变动时用 `--model` 指定选择器中的完整 ID。单图默认作为首帧，只参考形象时加 `--task reference`。多图可重复传入 `--ref`。输入路径相对于当前目录，`--out-file` 相对于输出目录，工具拒绝覆盖无关文件。
 
+
+### 批量生图
+
+把下列示例保存为 UTF-8 的 images.json。逐条执行，遇错即停，已提交的任务只恢复结果。再次执行前先核对计划和任务 ID。同内容需重拍时用不同的 take。输入文件路径相对于清单目录。可选字段有 model、resolution、refs、out_file 和 take。prompt_file 可替代 prompt。只使用可信清单，逐项检查附件。
+
+~~~json
+[
+  {"prompt":"A red paper boat in the rain","aspect":"1:1"},
+  {"prompt":"A green paper boat at dawn","aspect":"1:1"}
+]
+~~~
+
+~~~powershell
+aistudio batch images.json
+aistudio batch images.json --execute --max-new 2
+~~~
+
+第一行仅在本地生成计划，不上传。第二行允许本次最多提交两条新请求。只恢复或复用时改为 --max-new 0。
+
 ## 断线或卡住
 
-保留专用窗口并最小化。用错误信息、终端的 `job=` 或 `doctor` 返回的 `pending` 找到任务编号，替换下面的 `JOB_ID`。
+默认使用已登录 Edge 中一个临时后台标签。普通窗口须保持打开。扩展不会另开窗口，文件通过本地校验后才请求关闭标签。失败时保留待恢复的页面。切到该标签可能暂停操作，回到其他标签后执行 resume。cleanup=closed 表示已关闭，detached 表示放弃控制并保留用户接手或已变化的标签，pending 表示本地文件已保存但关闭确认失败，此时用原 ID 执行 resume。用错误信息、终端的 `job=` 或 `doctor` 返回的 `pending` 找到任务编号，替换下面的 `JOB_ID`。
 
 ```powershell
 aistudio status JOB_ID
 aistudio resume JOB_ID --timeout 180
 ```
 
-恢复需要原标签页、已保存的会话或本地下载文件。如果决定放弃，先在网页确认结果，再执行 `aistudio release JOB_ID --confirm` 释放工作窗口。这个命令无法取消云端任务。只更换输出文件名会复用原任务，明确需要重新生成时才使用 `--take 2`。
+恢复需要原标签页、已保存的会话或本地下载文件。如果决定放弃，先在网页确认结果，再执行 `aistudio release JOB_ID --confirm` 释放占用。这个命令无法取消云端任务。只更换输出文件名会复用原任务，明确需要重新生成时才使用 `--take 2`。
 
 | 提示 | 处理方法 |
 | --- | --- |
 | `extension_offline` | 检查个人资料和加载目录，运行 `doctor` 时点击扩展图标。升级后再次执行 `aistudio setup` 并重新加载扩展。 |
-| `login_required`、`workspace_changed` | 手动重新登录，保持专用窗口只有一个标签页。 |
+| `login_required`、`workspace_changed` | 手动重新登录，保持临时标签在原窗口中。 |
 | `billing_unknown`、`permission_denied`、`quota` | 在网页核对密钥选择、权限或额度，条件不满足时停止。 |
 | `model_unavailable` 或控件错误 | 运行 `models` 和 `inspect`，网页改版会影响自动化，控件主要适配英文界面。 |
-| `foreground_required_render` | 自己切到专用页等结果显示，再最小化并执行 `resume`。 |
+| `foreground_required_render` | 自己切到专用页等结果显示，再切回原标签并执行 `resume`。 |
 
 ## 隐私
 

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aistudio-cli"
-version = "0.1.0"
-description = "Script Google AI Studio from a terminal or AI agent using one minimized Edge window."
+version = "0.2.1"
+description = "Script Google AI Studio from a terminal or AI agent using a temporary Edge background tab."
 readme = "README.md"
 license = "AGPL-3.0-only"
 license-files = ["LICENSE", "NOTICE"]

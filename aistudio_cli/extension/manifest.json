@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "AI Studio CLI · Edge Bridge",
-  "version": "0.1.0",
+  "version": "0.2.1",
   "minimum_chrome_version": "120",
-  "description": "Connect the local CLI to Google AI Studio in one minimized Edge window. Click to wake the bridge.",
+  "description": "Connect the local CLI to Google AI Studio in a temporary background Edge tab. Click to wake the bridge.",
   "permissions": ["scripting", "storage", "alarms"],
   "host_permissions": ["https://aistudio.google.com/*", "http://127.0.0.1/*"],
   "background": { "service_worker": "worker.js" },

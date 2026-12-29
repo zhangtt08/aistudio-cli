@@ -43,11 +43,30 @@
       const v = fn();
       if (v) return v;
       if (Date.now() >= end) fail(reason);
-      await delay(200);
+      // Hidden tabs throttle timers. Wake on actual DOM changes, while keeping
+      // a timer for controls whose value changes without mutating the DOM.
+      await changed(300);
     }
   }
+  function changed(ms) {
+    return new Promise(resolve => {
+      let timer;
+      const observer = new MutationObserver(finish);
+      function finish() {
+        clearTimeout(timer);
+        observer.disconnect();
+        resolve();
+      }
+      observer.observe(document.documentElement, {
+        childList: true, subtree: true,
+        attributes: true, attributeFilter: ["disabled", "aria-disabled", "aria-selected"],
+      });
+      timer = setTimeout(finish, ms);
+    });
+  }
+  let requestId;
   async function rpc(kind, data = {}) {
-    const r = await chrome.runtime.sendMessage({ kind, data });
+    const r = await chrome.runtime.sendMessage({ kind, data, requestId });
     if (!r || r.error) fail(r?.error || "bridge_lost");
     return r.result;
   }
@@ -523,10 +542,14 @@
     );
   }
   async function media(job) {
-    const area = responseArea() || one("ms-chat-turn.agent-turn");
+    const area = responseArea() || all("ms-chat-turn.agent-turn").at(-1);
     if (["image", "video"].includes(job.mode) && !area) return null;
     const kind = job.mode;
     if (kind === "image") {
+      // Lazy images in minimized tabs may never receive a viewport callback.
+      for (const img of all("img", area)) {
+        if (!img.complete && img.loading === "lazy") img.loading = "eager";
+      }
       const candidates = all("img", area).filter(
         (x) =>
           x.complete &&
@@ -556,25 +579,56 @@
       return { src: url };
     }
   }
-  async function collect(job) {
+  // Only inspect app diagnostics, never the prompt or generated prose.
+  const notices = () => vis(
+    "mat-snack-bar-container,[role=alert],ms-error,.error-message,.error-container,[data-test-id*=error]",
+  ).filter(node => !node.closest("ms-prompt-box,ms-prompt-input-wrapper,ms-markdown,ms-thought-chunk,[contenteditable=true]"));
+  const isRunning = () => btn(
+    /^(?:Stop(?: generating| generation)?|Cancel generation|停止(?:生成)?|取消生成)(?:\s|$)/i,
+  );
+  async function imageBlob(src) {
+    // Retry just one read of the same allowed media URL, never the generation.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt) await delay(900);
+      const response = await fetch(src, {signal: AbortSignal.timeout(25000)}).catch(() => null);
+      if (response?.ok) {
+        const blob = await response.blob().catch(() => null);
+        if (blob) return blob;
+      } else if (response && response.status < 500) {
+        if (response.status === 429) fail("quota");
+        if (response.status === 401 || response.status === 403) fail("media_access_denied");
+        break;
+      }
+    }
+    fail("media_fetch_failed");
+  }
+  async function collect(job, prior = new Map()) {
+    let savedIdle = 0, failedSince = 0;
+    const image = job.mode === "image";
     let last = "",
       stable = 0,
       link;
     const end = Date.now() + 1000 * job.timeout;
     while (Date.now() < end) {
       bringLastTurnIntoView();
+      if (job.mode === "image" && document.hidden) {
+        const turn = responseArea() || all("ms-chat-turn.agent-turn").at(-1);
+        if (turn && !turn.querySelector("img")) {
+          turn.scrollIntoView({ behavior: "instant", block: "center" });
+          window.dispatchEvent(new Event("resize"));
+        }
+      }
       const url = saved();
+      if ((job.url && url && job.url !== url) ||
+          (image && link && url && link !== url)) fail("wrong_conversation");
       if (url && url !== link) {
         await rpc("progress", { url });
         link = url;
       }
-      const status = vis(
-        "mat-snack-bar-container,[role=alert],ms-error,.error-message,.error-container,[data-test-id*=error]",
-      )
-        .map(text)
-        .join(" ");
-      // AI Studio sometimes displays a blocked input inline instead of an alert.
-      const blocked = /Input blocked:\s*Sorry|can't create videos with real people's names or likenesses|输入内容已被阻止|输入被拦截/i;
+      const status = notices()
+        .filter(node => prior.get(node) !== text(node))
+        .map(text).join(" ");
+      const blocked = /Input blocked:\s*Sorry|can't create videos with real people's names or likenesses|输入内容已被阻止|输入被拦截|blocked (?:for|by|due to) safety|safety (?:filter|policy) violation|因安全原因被阻止/i;
       if (blocked.test(status) ||
           (job.mode === "video" && blocked.test(document.body.innerText))) {
         fail("blocked_by_model");
@@ -582,13 +636,18 @@
       if (/permission denied|权限遭拒|权限不足/i.test(status))
         fail("permission_denied");
       if (/quota|rate limit|配额|额度已/i.test(status)) fail("quota");
-      if (/failed|失败|internal error|safety|出错/i.test(status))
-        fail("generation_failed");
-      const running = btn(
-        /^Stop(?: generating)?$|^停止生成$|^Cancel generation$/i,
-      );
+      const running = isRunning();
+      const failed = /failed|失败|internal error|something went wrong|出错/i.test(status);
+      if (!image && (failed || /safety/i.test(status))) fail("generation_failed");
+      if (image) {
+        // A snackbar can be unrelated to Run (e.g. autosave) or disappear
+        // before the image loads. Keep polling while generation is active.
+        if (/safety|安全策略|安全过滤/i.test(status)) fail("blocked_by_model");
+        if (failed && !running) failedSince ||= Date.now();
+        else failedSince = 0;
+      }
       if (
-        !running &&
+        !image && !running &&
         vis("ms-chat-turn.agent-turn").length &&
         !text(responseArea()) &&
         !one("ms-chat-turn.agent-turn video,ms-chat-turn.agent-turn img") &&
@@ -617,6 +676,15 @@
         }
       } else {
         const el = await media(job);
+        if (image && !el && failedSince && Date.now() - failedSince >= 8500) {
+          // Unknown status is recoverable. The worker must keep the tab even
+          // when AI Studio has not assigned a persistent conversation URL.
+          fail("generation_failed");
+        }
+        if (image && !job.resume && link && !running && !el && document.hidden) {
+          savedIdle ||= Date.now();
+          if (Date.now() - savedIdle > 15000) fail("foreground_required_render");
+        } else savedIdle = 0;
         if (el && !running) {
           const src = el.currentSrc || el.src;
           if (
@@ -626,9 +694,14 @@
           )
             fail("unsupported_media_source");
           if (el.tagName === "AUDIO") el.pause();
-          const res = await fetch(src);
-          if (!res.ok) fail("media_fetch_failed");
-          const blob = await res.blob();
+          let blob;
+          if (image) {
+            blob = await imageBlob(src);
+          } else {
+            const res = await fetch(src);
+            if (!res.ok) fail("media_fetch_failed");
+            blob = await res.blob();
+          }
           const type = ["tts", "music"].includes(job.mode) ? "audio" : job.mode;
           if (
             blob.type &&
@@ -641,7 +714,10 @@
           return { ...result, url: link || saved() };
         }
       }
-      await delay(700);
+      // Keep the text stability interval even during streaming. Only wake
+      // immediately on media changes while an image or video is pending.
+      if (job.mode === "image" || job.mode === "video") await changed(700);
+      else await delay(700);
     }
     fail("timeout");
   }
@@ -649,6 +725,12 @@
     if (job.mode === "models") return catalog();
     if (job.resume) {
       if (job.url && job.url !== saved()) fail("wrong_conversation");
+      if (job.mode === "image" && job.reloadSaved && job.url && job.url === saved()) {
+        if (isRunning()) fail("still_generating");
+        if (await media(job)) return collect(job);
+        setTimeout(() => location.reload(), 500);
+        fail("saved_view_reloading");
+      }
       return collect(job);
     }
     await until(
@@ -658,7 +740,7 @@
       "model_unavailable",
       30000,
     );
-    await delay(600);
+    if (job.inspect) await delay(250);
     if (job.inspect)
       return {
         submitted: false,
@@ -668,6 +750,9 @@
       };
     if (job.mode === "live") fail("foreground_required_live");
     if (job.mode === "build") fail("build_review_required");
+    await until(keyless, "billing_unknown", 6000);
+    if (job.mode === "image" || job.mode === "video")
+      await until(() => combo("Aspect ratio"), "setting_missing:Aspect ratio", 8000);
     guard(job);
     const run = await configure(job);
     if (job.dry)
@@ -675,13 +760,25 @@
         submitted: false,
         model: job.model,
       };
+    const prior = new Map();
+    if (job.mode === "image") {
+      for (const node of notices()) {
+        const message = text(node);
+        if (/quota|rate limit|配额|额度已/i.test(message)) fail("quota");
+        if (/permission denied|权限遭拒|权限不足/i.test(message)) fail("permission_denied");
+        if (/upload failed|failed to upload|上传失败/i.test(message)) fail("upload_failed");
+        if (!/safety|blocked|拦截|阻止|安全策略/i.test(message)) prior.set(node, message);
+      }
+    }
     await rpc("commit");
     guard(job);
     click(run);
-    return collect(job);
+    if (job.mode === "image") await rpc("progress", {phase: "run_clicked", url: saved()});
+    return collect(job, prior);
   }
   globalThis.__studioListener = (m, sender, send) => {
     if (!m.exec || sender.id !== chrome.runtime.id) return false;
+    requestId = m.requestId;
     doJob(m.exec).then(send, (e) =>
       send({ error: e.message || "studio_error" }),
     );
